@@ -78,23 +78,60 @@ async function launchSessionOnce() {
         viewport: { width: 1366, height: 900 },
     });
     const page = await context.newPage();
-    // Skip heavy assets; we only need the scripts that set cookies.
-    await page.route('**/*.{png,jpg,jpeg,webp,gif,svg,woff,woff2,mp4}', (r) => r.abort());
+    // Skip heavy assets and third-party requests; only first-party HTML, Akamai scripts, and API calls are needed.
+    await page.route('**/*', (route) => {
+        const req = route.request();
+        if (['image', 'media', 'font', 'stylesheet'].includes(req.resourceType())) {
+            return route.abort();
+        }
+        try {
+            const { hostname } = new URL(req.url());
+            if (hostname !== 'woolworths.com.au' && !hostname.endsWith('.woolworths.com.au')) {
+                return route.abort();
+            }
+        } catch {
+            return route.abort();
+        }
+        return route.continue();
+    });
 
+    let status = null;
     try {
         log.info('Bootstrapping session on woolworths.com.au ...');
-        await page.goto(BASE, { waitUntil: 'domcontentloaded', timeout: 40_000 });
+        const response = await page.goto(BASE, { waitUntil: 'commit', timeout: 60_000 });
+        status = response?.status() ?? null;
+        if (status === 403 || status === 429) {
+            throw new Error(`Homepage blocked with HTTP ${status}`);
+        }
+        await page.waitForLoadState('domcontentloaded', { timeout: 25_000 }).catch(() => {
+            log.warning('domcontentloaded timed out after commit; continuing with committed session.');
+        });
         await waitForBotCookie(context);
         region = (await context.cookies(BASE)).find((c) => c.name === 'bff_region')?.value ?? null;
         return { browser, page };
     } catch (err) {
+        let currentUrl = '';
+        try {
+            currentUrl = page.url();
+        } catch {
+            currentUrl = '';
+        }
+        const cookieNames = await context
+            .cookies(BASE)
+            .then((cookies) => cookies.map((c) => c.name))
+            .catch(() => []);
+        log.warning('Session bootstrap diagnostics', {
+            status,
+            currentUrl,
+            cookieNames,
+        });
         await browser.close().catch(() => {});
         throw err;
     }
 }
 
 /** Launch a session, retrying on a fresh proxy IP if the bootstrap fails. */
-async function launchSession(maxAttempts = 4) {
+async function launchSession(maxAttempts = 5) {
     for (let attempt = 1; ; attempt++) {
         try {
             return await launchSessionOnce();

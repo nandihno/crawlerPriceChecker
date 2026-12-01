@@ -56,7 +56,7 @@ async function launchSessionOnce(proxyConfiguration) {
         headless: !Actor.isAtHome(),
         proxy: launchProxy,
         ...(Actor.isAtHome() ? { channel: 'chrome' } : {}),
-        args: ['--disable-blink-features=AutomationControlled'],
+        args: ['--disable-blink-features=AutomationControlled', '--disable-dev-shm-usage'],
     });
 
     const context = await browser.newContext({
@@ -66,23 +66,63 @@ async function launchSessionOnce(proxyConfiguration) {
     });
 
     const page = await context.newPage();
-    // Skip heavy static assets and Dynatrace RUM (which wraps window.fetch and injects x-dtpc headers).
-    await page.route('**/*.{png,jpg,jpeg,webp,gif,svg,woff,woff2,mp4}', (r) => r.abort());
-    await page.route('**/ruxitagentjs*', (r) => r.abort());
+    // Skip heavy static assets, Dynatrace RUM, and third-party hosts to save RAM and avoid hanging domcontentloaded.
+    await page.route('**/*', (route) => {
+        const req = route.request();
+        if (['image', 'media', 'font', 'stylesheet'].includes(req.resourceType())) {
+            return route.abort();
+        }
+        const url = req.url();
+        if (url.includes('ruxitagentjs')) {
+            return route.abort();
+        }
+        try {
+            const { hostname } = new URL(url);
+            if (hostname !== 'aldi.com.au' && !hostname.endsWith('.aldi.com.au')) {
+                return route.abort();
+            }
+        } catch {
+            return route.abort();
+        }
+        return route.continue();
+    });
 
+    let status = null;
     try {
         log.info('Bootstrapping session on aldi.com.au...');
-        const homeResp = await page.goto(BASE_URL, { waitUntil: 'domcontentloaded', timeout: 45_000 });
-        log.info('Homepage loaded', { status: homeResp?.status(), url: page.url() });
+        const homeResp = await page.goto(BASE_URL, { waitUntil: 'commit', timeout: 60_000 });
+        status = homeResp?.status() ?? null;
+        if (status === 403 || status === 429) {
+            throw new Error(`Homepage blocked with HTTP ${status}`);
+        }
+        await page.waitForLoadState('domcontentloaded', { timeout: 25_000 }).catch(() => {
+            log.warning('domcontentloaded timed out after commit; continuing with committed session.');
+        });
+        log.info('Homepage loaded', { status, url: page.url() });
         await waitForBotCookie(context);
         return { browser, context, page };
     } catch (err) {
+        let currentUrl = '';
+        try {
+            currentUrl = page.url();
+        } catch {
+            currentUrl = '';
+        }
+        const cookieNames = await context
+            .cookies(BASE_URL)
+            .then((cookies) => cookies.map((c) => c.name))
+            .catch(() => []);
+        log.warning('Session bootstrap diagnostics', {
+            status,
+            currentUrl,
+            cookieNames,
+        });
         await browser.close().catch(() => {});
         throw err;
     }
 }
 
-async function launchSession(proxyConfiguration, maxAttempts = 4) {
+async function launchSession(proxyConfiguration, maxAttempts = 5) {
     for (let attempt = 1; ; attempt++) {
         try {
             return await launchSessionOnce(proxyConfiguration);
@@ -149,6 +189,7 @@ try {
                     fetch(targetUrl, {
                         method: 'GET',
                         credentials,
+                        signal: AbortSignal.timeout(25_000),
                         headers: {
                             Accept: 'application/json, text/plain, */*',
                         },
