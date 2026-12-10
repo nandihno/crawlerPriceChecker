@@ -86,9 +86,21 @@ function jsonResponse(body: unknown, status = 200): Response {
     headers: {
       "Content-Type": "application/json",
       "Access-Control-Allow-Origin": "*",
-      "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type, x-apify-token",
+      "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type, x-apify-token, x-webhook-secret",
     },
   });
+}
+
+function timingSafeEqual(a: string, b: string): boolean {
+  const enc = new TextEncoder();
+  const bufA = enc.encode(a);
+  const bufB = enc.encode(b);
+  if (bufA.byteLength !== bufB.byteLength) return false;
+  let diff = 0;
+  for (let i = 0; i < bufA.byteLength; i++) {
+    diff |= bufA[i] ^ bufB[i];
+  }
+  return diff === 0;
 }
 
 async function fetchApifyJson<T>(url: string, token?: string | null): Promise<T | null> {
@@ -219,6 +231,16 @@ Deno.serve(async (req: Request) => {
   }
 
   try {
+    const expectedWebhookSecret = Deno.env.get("INGEST_WEBHOOK_SECRET");
+    if (!expectedWebhookSecret) {
+      return jsonResponse({ error: "Missing INGEST_WEBHOOK_SECRET" }, 500);
+    }
+
+    const providedWebhookSecret = req.headers.get("x-webhook-secret");
+    if (!providedWebhookSecret || !timingSafeEqual(providedWebhookSecret, expectedWebhookSecret)) {
+      return jsonResponse({ error: "Unauthorized" }, 401);
+    }
+
     const supabaseUrl = Deno.env.get("SUPABASE_URL");
     const serviceRoleKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY");
     if (!supabaseUrl || !serviceRoleKey) {
